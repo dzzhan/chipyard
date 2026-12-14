@@ -1,0 +1,8 @@
+72bb4f64fa6bf2a77f758dd9af36b5a91dc2b88ba7abaf0b26bc1b4b84a4310b  ./chipyard-tree.tar.zst.part-00
+330eb79741574f88603a7d377e1602b0a835d4044eca478c0ac3aca023cc6a54  ./chipyard-tree.tar.zst.part-01
+c5d2e5836bed6dffe8a1fa969eddfe7db42ad3da09d68c8271f2288ab1c59d87  ./chipyard-tree.tar.zst.part-02
+20973eabba9ffa7ac027a0970341b5c85a06903f38beffd7a4049632b2d2f30c  ./chipyard-tree.tar.zst.part-03
+388d400ab32b874c91b483f60212348d12e7537c40f1198d1662601232cd3525  ./coursier-cache.tar.zst
+ae7db00ce8b093e50c994518b90203544e063b4bc574836a048bb142b950b2c9  ./deps/debs/libzstd1_1.4.8+dfsg-3build1_amd64.deb
+ed24d3ce81f08cce91010b65202301c3193ae22b0e08f50b8829929ff56b0b2a  ./deps/debs/zstd_1.4.8+dfsg-3build1_amd64.deb
+a5a1e974ed3e291fc0113c35e9bb2694c1e2459c7d8c114fd24662cda84fcfce  ./MANIFEST.env

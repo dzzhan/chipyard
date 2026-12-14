@@ -1,0 +1,132 @@
+# Chipyard 离线环境 打包与恢复说明
+
+目标:把 `/data/z00008191/chipyard` 现有的开发环境(含 conda 环境、RISC-V 工具链、Scala 依赖缓存、已编译的产物)打成离线包,在**没有外网**的 **Ubuntu 22.04 x86_64** 上一键恢复。
+
+## 1. 目录内容
+
+| 文件 | 说明 |
+|---|---|
+| `pack_chipyard_offline.sh` | 打包脚本(在现有环境的机器上运行) |
+| `restore_chipyard_offline.sh` | 恢复脚本(在目标机器上运行),含环境检查、依赖自动安装、离线验证 |
+| `README_恢复说明.md` | 本文档 |
+| `chipyard-tree.tar.zst.part-NN` | Chipyard 源码树 + `.conda-env`(含 RISC-V 工具链、verilator、JDK、sbt 等),按 1900 MB(适配 GitHub LFS 单文件 2 GB 上限) 分卷 |
+| `coursier-cache.tar.zst` | Scala/sbt 依赖缓存(`~/.cache/coursier`) |
+| `deps/debs/*.deb` | Ubuntu 22.04 的 `zstd`、`libzstd1`(解包需要,最小化系统可能没有) |
+| `MANIFEST.env`、`SHA256SUMS` | 打包清单与校验和 |
+| `pack-*.log`、`restore-*.log` | 运行日志 |
+
+整个目录一起拷贝(U 盘 / 内网盘),不要只拷其中一部分。
+
+## 2. 包里有什么、没有什么
+
+**已包含**
+
+- `/data/z00008191/chipyard` 全部源码与子模块**工作区**(含未提交的改动,如 `fpga/src/main/scala/a7lite`、`FireSimA7LiteBaremetalConfig`、`sims/firesim` 的 a7lite_eth 平台)
+- `.conda-env`:Python 3.10、JDK、sbt、Verilator、CIRCT(firtool)、cmake、ninja、qemu-system-riscv64、GCC 工具链,以及 `riscv-tools`(`riscv64-unknown-elf-*`、`riscv64-unknown-linux-gnu-*`、spike 等)
+- 已编译的 Scala 产物(各 `target/` 目录、`.classpath_cache/*.jar`——后者是 `make` 的依赖,tapeout 工程依赖的 play-json 不在 coursier 缓存里,缺了它离线无法重建)、`sims/verilator`、`sims/firesim` 的已生成产物(`generated-src`、`output`),因此恢复后不需要重新全量编译
+- sbt 依赖:`.ivy2`、`.sbt`(随源码树)与 `~/.cache/coursier`
+
+**按要求没有打包**
+
+- `.git/modules`(各子模块的 git 历史)—— 子模块目录里的文件完整,但 `git log/status` 在子模块内不可用;顶层仓库的 `.git`(67 MB)保留
+- `software/firemarshal`(只留空目录和 `README.OFFLINE`)—— 需要用 FireMarshal 构建 Linux 镜像时另外拷入
+
+**可再生/无用,也没有打包**
+
+`.conda-env/.condatmp`(500 MB 临时文件)、`.conda-env/pkgs`(包缓存)、`.conda-lock-env`、`tags`、`*.log`、`__pycache__`
+
+**离线环境里依然需要自备**
+
+- Vivado(Xilinx 工具,自行安装)
+- 从网络下载内容的流程:FireMarshal 的 buildroot/kernel 下载、`git submodule update`、`conda install`、`pip install` 等
+
+## 3. 打包(在现有环境机器上)
+
+```bash
+cd /data/z00008191/chipyard_env
+./pack_chipyard_offline.sh               # 默认: zstd -6, 全部核, 分卷 1900M
+./pack_chipyard_offline.sh --dry-run     # 只检查并打印排除项
+```
+
+常用选项:`--level N`(压缩级别)、`--split 0`(不分卷)、`--no-debs`(不下载 .deb)、`--force`(忽略 sbt/仿真进程检查)。
+
+脚本会:检查工具、确认没有 sbt/仿真进程在使用目录、下载 `zstd`/`libzstd1` 的 .deb、`tar | zstd | split` 打包源码树、打包 coursier 缓存、生成 `MANIFEST.env` 与 `SHA256SUMS`。
+
+## 4. 恢复(在目标 Ubuntu 22.04 上)
+
+目标机最低要求:x86_64、glibc ≥ 2.35(Ubuntu 22.04 自带)、内存 ≥ 16 GiB(建议)、可用磁盘约 **25 GiB**(源码树解开约 17 GiB + coursier 0.3 GiB + 余量)。
+
+```bash
+cd chipyard_env                                   # 拷过去的目录
+./restore_chipyard_offline.sh --check-only        # 先只做环境检查, 不改动系统
+./restore_chipyard_offline.sh                     # 一键恢复
+```
+
+恢复脚本的 6 个步骤:
+
+| 步骤 | 内容 |
+|---|---|
+| 1 环境检查 | OS/架构/glibc、内存、磁盘、数据文件是否齐全、必需命令、目标路径与 sudo 权限、是否支持断网命名空间验证 |
+| 2 依赖自动安装 | 缺 `zstd` 时:① 有 sudo → 用随包 `.deb` `dpkg -i`;② 无 sudo → 把 `.deb` 解到 `~/.local/share/chipyard-offline-deps` 并加入 `PATH`;③ 仍不行再试 `apt-get`(需要软件源)。然后校验 SHA256 |
+| 3 路径准备 | 创建 `/data/z00008191`(必要时 sudo);若当前用户 HOME 不是 `/home/z00008191`,创建兼容目录 |
+| 4 解包 | 源码树 → `/data/z00008191/chipyard`;coursier 缓存 → `$HOME/.cache/coursier` |
+| 5 路径兼容与离线配置 | 建软链接 `/home/z00008191/chipyard -> /data/z00008191/chipyard`;生成 `env-offline.sh`;为被排除的目录建空目录 |
+| 6 离线验证 | 在断网命名空间内检查 java/python/git/make/cmake/verilator/firtool/riscv 工具链/qemu,编译一个 RISC-V 裸机程序,用 Verilator 编译运行一个小模块,并让 sbt 以离线模式解析 `chipyard` 工程 |
+
+其他选项:`--force`(目标已存在时先改名备份)、`--skip-checksum`、`--no-verify`、`--deep`(验证时再生成一份 `TinyRocketConfig` 的 RTL,数分钟)、`--yes`(全部确认,适合自动化)。
+
+### 4.1 使用
+
+```bash
+source /data/z00008191/chipyard/env-offline.sh   # 激活 conda、设置 RISCV/PATH, 强制 sbt/coursier 离线
+cd /data/z00008191/chipyard/sims/verilator
+make CONFIG=RocketConfig                         # 示例
+```
+
+`env-offline.sh` 先加载 Chipyard 自带的 `env.sh`,再设置:`COURSIER_MODE=offline`、`SBT_OPTS` 增加 `-Dsbt.offline=true`、清除代理变量、设置 JVM 内存参数。
+
+## 5. 为什么路径不能改
+
+| 路径 | 原因 |
+|---|---|
+| `/data/z00008191/chipyard` | `env.sh`、sbt/zinc 增量编译的分析文件、FireSim 平台文件都写了这个绝对路径;换路径会触发全量重编译,部分脚本会直接失效 |
+| `/home/z00008191/chipyard` | conda 环境的前缀写在 5000+ 个文件里(含 634 个 ELF 二进制,无法 sed 替换),`conda activate` 与 `.conda-env/bin` 下的脚本依赖它 |
+| `/home/z00008191/.cache/coursier` | sbt 的 classpath 直接引用该路径下的 jar |
+
+因此目标机**应使用同样的路径**。用户名不同也可以:脚本会用 `sudo` 创建 `/home/z00008191` 作为兼容目录,并把其中的 `chipyard`、`.cache/coursier` 软链接到真实位置。**没有 sudo 且 `/data/z00008191`、`/home/z00008191` 不可写时无法恢复**,请让管理员先执行:
+
+```bash
+sudo mkdir -p /data/z00008191 /home/z00008191
+sudo chown $(id -un):$(id -gn) /data/z00008191 /home/z00008191
+```
+
+## 6. 试装/演练模式
+
+在同一台机器上不覆盖现有环境,验证包可用:
+
+```bash
+./restore_chipyard_offline.sh --target /data/z00008191/restore_test --yes
+```
+
+解到 `restore_test/chipyard`,验证时在用户命名空间(`unshare -Urmn`)里把它绑定挂载到标准路径并断网运行,验证完即可删除该目录。
+
+## 7. 常见问题
+
+| 现象 | 处理 |
+|---|---|
+| `缺少命令: zstd` 且没有 sudo | 脚本会自动解到用户目录;若报 `dpkg-deb` 不存在,请管理员 `sudo dpkg -i deps/debs/*.deb` |
+| `$CANON_PARENT 不可写` | 见 §5,让管理员创建目录并授权 |
+| 磁盘不足 | 源码树解开约 17 GiB;把包放在别的盘,目标盘留 25 GiB 以上 |
+| `SHA256 校验失败` | 拷贝损坏,重新拷贝出错的文件(`sha256sum -c SHA256SUMS` 可定位) |
+| sbt 提示要联网 | 确认已 `source env-offline.sh`;检查 `~/.cache/coursier` 是否存在且 `/home/z00008191/.cache/coursier` 指向它 |
+| 第一次编译很慢 | sbt 增量编译命中缓存时很快;若用户名/路径不同导致 classpath 变化,会重编译一遍 |
+| `unshare` 不可用 | 只影响验证的断网隔离,不影响使用;可 `--no-verify` |
+| 需要 `git log` / 子模块历史 | 本包不含 `.git/modules`,需要时从原环境另行拷贝 `.git/modules` |
+| 需要 FireMarshal / Linux 镜像构建 | 本包不含 `software/firemarshal`,需要时单独拷入并准备其下载缓存 |
+
+## 8. 验证记录
+
+- 打包产物:源码树 2 个分卷(3.7 GiB + 2.6 GiB)+ coursier 缓存 231 MiB + deb,共约 6.6 GiB;解开后源码树约 16 GiB。
+- 在打包机上用试装模式(`--target ... --deep`)恢复到另一个目录,并在**断网命名空间**中通过全部 14 项检查,包括 sbt 离线解析和 `make -C sims/verilator verilog CONFIG=TinyRocketConfig` 离线生成 RTL。
+- **还没有**在另一台全新的 Ubuntu 22.04 上验证,也没有验证 `.git/modules` 缺失对子模块内 git 操作的影响。
+- 试装验证时发现:`unshare -r` 下 Java 的 `user.home` 会变成 `/root`,导致 coursier 访问 `/root/.cache`。`env-offline.sh` 已加入 `-Duser.home=$HOME`;正常用户登录不受影响。
