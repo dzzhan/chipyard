@@ -13,6 +13,11 @@
 | `coursier-cache.tar.zst` | Scala/sbt 依赖缓存(`~/.cache/coursier`) |
 | `deps/debs/*.deb` | Ubuntu 22.04 的 `zstd`、`libzstd1`(解包需要,最小化系统可能没有) |
 | `MANIFEST.env`、`SHA256SUMS` | 打包清单与校验和 |
+| `pack_vlsi_offline.sh` | VLSI 补充打包脚本(ASAP7 PDK + OpenROAD/Yosys/KLayout + Hammer + VLSI 配置) |
+| `restore_vlsi_offline.sh` | VLSI 补充恢复脚本(在主环境恢复完成后运行,含离线验证) |
+| `vlsi-tools-pdk.tar.zst[.part-NN]` | `/data/z00008191/opt/vlsi`(ASAP7 PDK NLDM/LEF/GDS/ORFS + Yosys + OpenROAD + KLayout) |
+| `vlsi-chipyard-overlay.tar.zst` | Chipyard `vlsi/` 增量代码(`example-vlsi-asap7-openroad`、`asap7-openroad*.yml`、`tutorial.mk`)与 `.conda-env` 中的 `hammer-vlsi[asap7]` |
+| `MANIFEST_VLSI.env`、`SHA256SUMS_VLSI` | VLSI 补充包清单与校验和 |
 | `pack-*.log`、`restore-*.log` | 运行日志 |
 
 整个目录一起拷贝(U 盘 / 内网盘),不要只拷其中一部分。
@@ -130,3 +135,40 @@ sudo chown $(id -un):$(id -gn) /data/z00008191 /home/z00008191
 - 在打包机上用试装模式(`--target ... --deep`)恢复到另一个目录,并在**断网命名空间**中通过全部 14 项检查,包括 sbt 离线解析和 `make -C sims/verilator verilog CONFIG=TinyRocketConfig` 离线生成 RTL。
 - **还没有**在另一台全新的 Ubuntu 22.04 上验证,也没有验证 `.git/modules` 缺失对子模块内 git 操作的影响。
 - 试装验证时发现:`unshare -r` 下 Java 的 `user.home` 会变成 `/root`,导致 coursier 访问 `/root/.cache`。`env-offline.sh` 已加入 `-Duser.home=$HOME`;正常用户登录不受影响。
+
+## 9. VLSI 补充包 (ASAP7 7nm + Hammer + Yosys + OpenROAD + KLayout)
+
+主包(`chipyard-tree.tar.zst.part-*`)不包含开源 VLSI 工具链与 ASAP7 PDK。补充包独立打包,可在不重打主包的前提下叠加恢复。
+
+### 9.1 补充包内容
+
+- **`vlsi-tools-pdk.tar.zst`** → `/data/z00008191/opt/vlsi`
+  - `asap7/`(`asap7_pdk_r1p7`、`asap7sc7p5t_27` 的 NLDM `.lib.gz`、LEF、GDS、CDL、Verilog、qrc;排除 2.7 GiB `.git` 历史与 2.6 GiB 未使用的 `LIB/CCS`)
+  - `asap7-orfs/`(`asap7_4x.lyt`、`asap7.lyp`、`rcx_patterns_4x.rules`、`setRC_4x.tcl`、`asap7_drc.py`)
+  - `conda-yosys/`(Yosys 0.27)、`conda-openroad/`(OpenROAD 2.0)、`conda-klayout/`(KLayout 0.28.5)
+- **`vlsi-chipyard-overlay.tar.zst`** → `/data/z00008191/chipyard`
+  - `vlsi/tutorial.mk`、`vlsi/example-vlsi-asap7-openroad`、`vlsi/example-designs/asap7-openroad.yml`、`vlsi/example-designs/asap7-openroad-rocket.yml`
+  - `.conda-env` 中的 `hammer-vlsi[asap7]==1.2.0`、`gdspy==1.4`、`ruamel.yaml==0.17.40`、`numpy==1.26.4` 及 CLI 入口(`hammer-vlsi`、`asap7_gds_scale` 等)
+
+### 9.2 打包与恢复
+
+```bash
+# 打包 (在现有环境机器上)
+cd /data/z00008191/chipyard_env
+./pack_vlsi_offline.sh
+
+# 恢复 (目标机先完成 restore_chipyard_offline.sh 后运行)
+./restore_vlsi_offline.sh --check-only
+./restore_vlsi_offline.sh
+```
+
+### 9.3 离线运行 ASAP7 + OpenROAD 完整流程
+
+```bash
+source /data/z00008191/chipyard/env-offline.sh
+cd /data/z00008191/chipyard/vlsi
+make buildfile tutorial=asap7-openroad   # 生成 TinyRocketConfig RTL 与 Hammer 配置
+make syn       tutorial=asap7-openroad   # Yosys 逻辑综合
+make par       tutorial=asap7-openroad   # OpenROAD 布局布线 + OpenRCX + KLayout GDSII + 4x→1x 缩放
+```
+
