@@ -18,6 +18,10 @@
 | `vlsi-tools-pdk.tar.zst[.part-NN]` | `/data/z00008191/opt/vlsi`(ASAP7 PDK NLDM/LEF/GDS/ORFS + Yosys + OpenROAD + KLayout) |
 | `vlsi-chipyard-overlay.tar.zst` | Chipyard `vlsi/` 增量代码(`example-vlsi-asap7-openroad`、`asap7-openroad*.yml`、`tutorial.mk`)与 `.conda-env` 中的 `hammer-vlsi[asap7]` |
 | `MANIFEST_VLSI.env`、`SHA256SUMS_VLSI` | VLSI 补充包清单与校验和 |
+| `pack_firemarshal_offline.sh`、`restore_firemarshal_offline.sh` | FireMarshal 补充包的打包/恢复脚本(见 §10) |
+| `firemarshal-tree.tar.zst[.part-NN]` | `software/firemarshal` 源码、子模块 git 数据、buildroot 源码包缓存 |
+| `deps/firemarshal-debs/*.deb`、`firemarshal-tools/` | 构建镜像所需的系统工具,以及用 `fuse2fs` 实现的 `guestmount`/`guestunmount` 包装 |
+| `MANIFEST_FIREMARSHAL.env`、`SHA256SUMS_FIREMARSHAL` | FireMarshal 补充包清单与校验和 |
 | `pack-*.log`、`restore-*.log` | 运行日志 |
 
 整个目录一起拷贝(U 盘 / 内网盘),不要只拷其中一部分。
@@ -31,10 +35,10 @@
 - 已编译的 Scala 产物(各 `target/` 目录、`.classpath_cache/*.jar`——后者是 `make` 的依赖,tapeout 工程依赖的 play-json 不在 coursier 缓存里,缺了它离线无法重建)、`sims/verilator`、`sims/firesim` 的已生成产物(`generated-src`、`output`),因此恢复后不需要重新全量编译
 - sbt 依赖:`.ivy2`、`.sbt`(随源码树)与 `~/.cache/coursier`
 
-**按要求没有打包**
+**主包没有打包**
 
 - `.git/modules`(各子模块的 git 历史)—— 子模块目录里的文件完整,但 `git log/status` 在子模块内不可用;顶层仓库的 `.git`(67 MB)保留
-- `software/firemarshal`(只留空目录和 `README.OFFLINE`)—— 需要用 FireMarshal 构建 Linux 镜像时另外拷入
+- `software/firemarshal`(只留空目录和 `README.OFFLINE`)—— 由 FireMarshal 补充包提供,见 §10
 
 **可再生/无用,也没有打包**
 
@@ -43,7 +47,7 @@
 **离线环境里依然需要自备**
 
 - Vivado(Xilinx 工具,自行安装)
-- 从网络下载内容的流程:FireMarshal 的 buildroot/kernel 下载、`git submodule update`、`conda install`、`pip install` 等
+- 从网络下载内容的流程:`git submodule update`、`conda install`、`pip install` 等
 
 ## 3. 打包(在现有环境机器上)
 
@@ -127,7 +131,7 @@ sudo chown $(id -un):$(id -gn) /data/z00008191 /home/z00008191
 | 第一次编译很慢 | sbt 增量编译命中缓存时很快;若用户名/路径不同导致 classpath 变化,会重编译一遍 |
 | `unshare` 不可用 | 只影响验证的断网隔离,不影响使用;可 `--no-verify` |
 | 需要 `git log` / 子模块历史 | 本包不含 `.git/modules`,需要时从原环境另行拷贝 `.git/modules` |
-| 需要 FireMarshal / Linux 镜像构建 | 本包不含 `software/firemarshal`,需要时单独拷入并准备其下载缓存 |
+| 需要 FireMarshal / Linux 镜像构建 | 主包不含,恢复主包后运行 `./restore_firemarshal_offline.sh`,见 §10 |
 
 ## 8. 验证记录
 
@@ -172,3 +176,73 @@ make syn       tutorial=asap7-openroad   # Yosys 逻辑综合
 make par       tutorial=asap7-openroad   # OpenROAD 布局布线 + OpenRCX + KLayout GDSII + 4x→1x 缩放
 ```
 
+## 10. FireMarshal 补充包(离线构建 Linux 镜像)
+
+在主包恢复完成后叠加恢复。恢复后可断网从源码构建 OpenSBI、Linux 6.16、busybox 和 buildroot 根文件系统。编译器、RISC-V 工具链和 QEMU 来自主包。
+
+### 10.1 内容
+
+- `software/firemarshal` 源码,含未提交改动、`workloads/arty-rocket-linux.json`、`marshal-config.yaml`
+- 6 个子模块的工作区与 git 数据:linux、opensbi、buildroot、busybox、iceblk-driver、icenet-driver。FireMarshal 用 git 状态判断是否需要重建,所以 git 数据不能省
+- `buildroot/dl`:`prototype`(默认)、`chipyard`、`firechip` 三种板级配置所需的全部源码包
+
+**不包含**:
+
+- 已有的镜像、日志和编译产物
+- Fedora/Ubuntu 发行版基础镜像,所以 `fedora-base`、`ubuntu-base` 类 workload 不能离线构建
+- 自行在 buildroot 配置中新增的软件包。需在有网机器上加好配置后重新打包
+
+### 10.2 恢复与构建
+
+```bash
+./restore_firemarshal_offline.sh --check-only   # 只检查
+./restore_firemarshal_offline.sh                # 恢复 + 快速验证
+./restore_firemarshal_offline.sh --build        # 恢复 + 断网完整构建 + QEMU 启动(8 核实测约 15~21 分钟)
+
+source /data/z00008191/chipyard/env-firemarshal-offline.sh
+cd /data/z00008191/chipyard/software/firemarshal
+./marshal build    workloads/arty-rocket-linux.json   # 磁盘版: *-bin + *.img
+./marshal -d build workloads/arty-rocket-linux.json   # nodisk 版: 单个 *-bin-nodisk
+```
+
+产物在 `images/prototype/arty-rocket-linux/`。已恢复过时加 `--force`(先改名备份)。`--build --board chipyard|firechip` 可验证其他板级。
+
+构建时会出现 3 次 `Attempting to download cached image`,这是 FireMarshal 尝试下载预构建镜像,离线时失败后自动转为本地构建,属正常现象。
+
+### 10.3 目标机要求
+
+- **请用普通用户构建,不要用 root**:root 下 buildroot 解包会尝试修改文件属主,在受限环境中会失败
+- `/usr/bin/sudo` 文件必须存在(FireMarshal 启动时固定调用),但不要求有 sudo 权限
+- `/usr/bin/file` 必须存在(buildroot 写死了路径);没有免密 sudo 时还需要 `/dev/fuse` 和 `fusermount3`。缺少时脚本用随包 `.deb` 安装,没有 sudo 权限则打印需要管理员执行的命令
+- `cpio`、`depmod`、`gawk`、`fuse2fs` 缺少时使用 `/data/z00008191/chipyard/.firemarshal-offline` 里的随包版本,不安装进系统
+
+### 10.4 用 QEMU 手动启动
+
+本机主包的 QEMU 8.2 不能用 `-bios none -kernel` 加载这些 ELF(链接地址为 0,与 QEMU 的 ROM 重叠),因此 `marshal launch` 不可用。需先转成裸镜像:
+
+```bash
+O=images/prototype/arty-rocket-linux
+riscv64-unknown-linux-gnu-objcopy -S -O binary $O/arty-rocket-linux-bin-nodisk /tmp/fw.bin
+qemu-system-riscv64 -nographic -machine virt -smp 1 -m 1G -bios /tmp/fw.bin
+```
+
+### 10.5 重新打包
+
+```bash
+./pack_firemarshal_offline.sh --dry-run
+./pack_firemarshal_offline.sh
+```
+
+打包会在源目录初始化缺少的驱动子模块,并把缺少的源码包下载到 `buildroot/dl`,不影响已有产物。文件中若含当前代理的口令则中止打包。
+
+### 10.6 验证记录
+
+2026-12-23/24,在 Ubuntu 22.04.5 最小根文件系统(ubuntu-base,chroot)中,以无 sudo 权限的普通用户、断网、从恢复到构建完整执行:
+
+| 板级 | workload | `marshal build` | `marshal -d build` | QEMU 启动到 `login:` |
+|---|---|---|---|---|
+| prototype | `arty-rocket-linux` | 803 s | 55 s | 磁盘版、nodisk 版均通过 |
+| chipyard | `br-base` | 977 s | 56 s | 磁盘版、nodisk 版均通过 |
+| firechip | `br-base` | 1130 s | 68 s | 磁盘版、nodisk 版均通过 |
+
+**未验证**:另一台物理机;FPGA 实板启动;测试共用打包机的内核(含 `/dev/fuse`);测试中 `/usr/bin/sudo` 是始终返回失败的占位脚本,`file`、`fuse3` 由随包 `.deb` 预先装入。

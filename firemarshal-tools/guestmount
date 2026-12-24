@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# guestmount 兼容包装: 用 fuse2fs 挂载裸 ext2/3/4 镜像, 供 FireMarshal 在没有 sudo / libguestfs 时使用。
+# 只实现 FireMarshal (wlutil.py: mountImg) 用到的参数:
+#   guestmount --pid-file F -o uid=U -o gid=G -a IMG -m /dev/sda MNT
+# 仅在系统没有真正的 guestmount 时生效 (env-firemarshal-offline.sh 把本目录放在 PATH 末尾)。
+set -euo pipefail
+
+pidfile=""; img=""; mnt=""; opts="fakeroot"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid-file) pidfile="$2"; shift 2;;
+    -o)         opts="$opts,$2"; shift 2;;
+    -a)         img="$2"; shift 2;;
+    -m)         [ "$2" = /dev/sda ] || { echo "guestmount(fuse2fs): 只支持整盘镜像 -m /dev/sda, 不支持 $2" >&2; exit 2; }; shift 2;;
+    -*)         echo "guestmount(fuse2fs): 不支持的参数 $1" >&2; exit 2;;
+    *)          mnt="$1"; shift;;
+  esac
+done
+[ -f "$img" ] && [ -d "$mnt" ] || { echo "guestmount(fuse2fs): 镜像或挂载点不存在: '$img' '$mnt'" >&2; exit 2; }
+img="$(readlink -f "$img")"; mnt="$(readlink -f "$mnt")"
+
+[ -r /dev/fuse ] && [ -w /dev/fuse ] || { echo "guestmount(fuse2fs): /dev/fuse 不可用 (需要内核 fuse 模块)" >&2; exit 1; }
+command -v fuse2fs >/dev/null 2>&1 || { echo "guestmount(fuse2fs): 找不到 fuse2fs, 见 chipyard_env/deps/firemarshal-debs" >&2; exit 1; }
+
+state="${TMPDIR:-/tmp}/fm-guestmount-$(id -u)-$(printf %s "$mnt" | sha256sum | cut -c1-16)"
+# 前台运行 (-f) 并放到后台, 这样能拿到真实 pid, 卸载时可以等它把数据写完
+setsid fuse2fs "$img" "$mnt" -f -o "$opts" >"$state.log" 2>&1 </dev/null &
+pid=$!
+for _ in $(seq 1 100); do
+  if mountpoint -q "$mnt"; then
+    echo "$pid" > "$state.pid"
+    [ -z "$pidfile" ] || echo "$pid" > "$pidfile"
+    exit 0
+  fi
+  kill -0 "$pid" 2>/dev/null || break
+  sleep 0.1
+done
+kill "$pid" 2>/dev/null || true
+echo "guestmount(fuse2fs): 挂载 $img 失败:" >&2
+cat "$state.log" >&2
+exit 1

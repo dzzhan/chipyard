@@ -13,6 +13,7 @@
 #
 # 用法: ./restore_vlsi_offline.sh [选项]
 #   --check-only      只做环境检查, 不改动系统
+#   --prefix DIR      安装到任意目录: 解到 DIR/opt/vlsi 与 DIR/chipyard (自动重定位路径)
 #   --target DIR      试装模式: 解到 DIR/opt/vlsi 与 DIR/chipyard (不覆盖标准路径)
 #   --force           目标 opt/vlsi 目录已存在时, 先改名备份再恢复
 #   --skip-checksum   跳过 SHA256 校验
@@ -23,20 +24,22 @@
 set -Eeuo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CHECK_ONLY=0; STAGE=""; FORCE=0; SKIP_SUM=0; DO_VERIFY=1; YES=0
+CHECK_ONLY=0; PREFIX=""; STAGE=""; FORCE=0; SKIP_SUM=0; DO_VERIFY=1; YES=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --check-only)    CHECK_ONLY=1; shift;;
+    --prefix)        PREFIX="$(readlink -m "$2")"; shift 2;;
     --target)        STAGE="$(readlink -m "$2")"; shift 2;;
     --force)         FORCE=1; shift;;
     --skip-checksum) SKIP_SUM=1; shift;;
     --no-verify)     DO_VERIFY=0; shift;;
     --yes|-y)        YES=1; shift;;
-    -h|--help)       sed -n '2,23p' "$0"; exit 0;;
+    -h|--help)       sed -n '2,24p' "$0"; exit 0;;
     *) echo "未知参数: $1"; exit 2;;
   esac
 done
+[ -n "$PREFIX" ] && [ -n "$STAGE" ] && { echo "--prefix 与 --target 不能同时使用"; exit 2; }
 
 LOG="$HERE/restore-vlsi-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG") 2>&1
@@ -55,7 +58,12 @@ step() { printf "\n==== %s ====\n" "$*"; }
 
 VLSI_PARENT_CANON="$(dirname "$CANON_VLSI_DIR")"   # /data/z00008191/opt
 VLSI_NAME="$(basename "$CANON_VLSI_DIR")"          # vlsi
-if [ -n "$STAGE" ]; then
+if [ -n "$PREFIX" ]; then
+  MODE="prefix"
+  VLSI_PARENT="$PREFIX/opt"
+  VLSI_DIR="$PREFIX/opt/$VLSI_NAME"
+  CY_DIR="$PREFIX/$(basename "$CANON_CY_DIR")"
+elif [ -n "$STAGE" ]; then
   MODE="stage"
   VLSI_PARENT="$STAGE/opt"
   VLSI_DIR="$STAGE/opt/$VLSI_NAME"
@@ -87,9 +95,9 @@ echo "工具版本: Yosys=[$YOSYS_VER] | OpenROAD=[$OPENROAD_VER] | KLayout=[$KL
 [ "$(uname -s)" = Linux ]  || bad "只支持 Linux"
 [ "$(uname -m)" = x86_64 ] && ok "CPU 架构 x86_64" || bad "需要 x86_64"
 
-if [ "$MODE" = canonical ]; then
+if [ "$MODE" = canonical ] || [ "$MODE" = prefix ]; then
   [ -d "$CY_DIR/.conda-env/bin" ] && ok "已找到主 Chipyard 环境: $CY_DIR" \
-    || bad "找不到 $CY_DIR/.conda-env (请先运行 restore_chipyard_offline.sh)"
+    || bad "找不到 $CY_DIR/.conda-env (请先运行 restore_chipyard_offline.sh$([ "$MODE" = prefix ] && echo " --prefix $PREFIX"))"
   if [ -e "$VLSI_DIR" ] && [ -n "$(ls -A "$VLSI_DIR" 2>/dev/null)" ]; then
     [ "$FORCE" = 1 ] && warn "$VLSI_DIR 已存在, --force: 将改名备份" || bad "$VLSI_DIR 已存在且非空 (加 --force 备份后覆盖)"
   fi
@@ -168,6 +176,28 @@ t0=$(date +%s)
 zstd -dc -T0 "$OVERLAY_FILE" | tar -x --no-same-owner -C "$CY_DIR"
 ok "Chipyard VLSI 代码与 Hammer 覆盖包解包完成 ($(( $(date +%s)-t0 ))s) -> $CY_DIR"
 
+if [ "$MODE" = prefix ]; then
+  # 1) 重定位 Hammer/ASAP7 YAML 配置中的 VLSI 路径
+  for f in "$CY_DIR/vlsi/example-designs"/asap7-openroad*.yml; do
+    [ -f "$f" ] && sed -i "s|$CANON_VLSI_DIR|$VLSI_DIR|g" "$f"
+  done
+  # 2) 重定位 opt/vlsi/conda-*/bin/* 与新解入的 hammer CLI shebang
+  for d in "$VLSI_DIR"/conda-*/bin "$CY_DIR/.conda-env/bin"; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      head -c 2 "$f" 2>/dev/null | grep -q '^#!' || continue
+      if head -n 1 "$f" 2>/dev/null | grep -q "$CANON_VLSI_DIR"; then
+        sed -i "1s|$CANON_VLSI_DIR|$VLSI_DIR|g" "$f"
+      fi
+      if head -n 1 "$f" 2>/dev/null | grep -q "/home/z00008191/chipyard\|$CANON_CY_DIR"; then
+        sed -i "1s|/home/z00008191/chipyard|$CY_DIR|g; 1s|$CANON_CY_DIR|$CY_DIR|g" "$f"
+      fi
+    done
+  done
+  ok "已完成 VLSI --prefix 路径重定位 -> $VLSI_DIR, $CY_DIR"
+fi
+
 # ----------------------------------------------------------------------------
 step "5/5 离线验证"
 # ----------------------------------------------------------------------------
@@ -188,7 +218,7 @@ chk "ASAP7 ORFS files"  bash -c "ls '$CHECK_VLSI_DIR/asap7-orfs/asap7_4x.lyt' '$
 chk "VLSI configs"      bash -c "test -x '$CHECK_CY_DIR/vlsi/example-vlsi-asap7-openroad' && test -f '$CHECK_CY_DIR/vlsi/example-designs/asap7-openroad.yml' && echo 'driver + yml present'"
 if [ -x "$CHECK_CY_DIR/.conda-env/bin/python" ]; then
   chk "hammer-vlsi + gdspy" "$CHECK_CY_DIR/.conda-env/bin/python" -c "import hammer, gdspy, ruamel.yaml, numpy; from hammer.technology.asap7 import gds_scale; import importlib.metadata as m; print('hammer-vlsi', m.version('hammer-vlsi'), 'gdspy', gdspy.__version__, 'numpy', numpy.__version__)"
-  chk "hammer-vlsi CLI"     bash -c "'$CHECK_CY_DIR/.conda-env/bin/hammer-vlsi' --help >/dev/null && echo 'hammer-vlsi --help ok'"
+  chk "hammer-vlsi CLI"     bash -c "PATH='$CHECK_CY_DIR/.conda-env/bin':\"\$PATH\" '$CHECK_CY_DIR/.conda-env/bin/hammer-vlsi' --help >/dev/null && echo 'hammer-vlsi --help ok'"
 fi
 echo "  汇总: 通过 $pass, 失败 $fail"
 [ "$fail" = 0 ]
@@ -209,9 +239,9 @@ echo
 echo "=================================================================="
 if [ "$NFAIL" = 0 ]; then
   echo "VLSI 补充环境恢复完成 ($NWARN 项警告)。使用方法:"
-  if [ "$MODE" = canonical ]; then
-    echo "    source $CANON_CY_DIR/env-offline.sh"
-    echo "    cd $CANON_CY_DIR/vlsi"
+  if [ "$MODE" = canonical ] || [ "$MODE" = prefix ]; then
+    echo "    source $CY_DIR/env-offline.sh"
+    echo "    cd $CY_DIR/vlsi"
     echo "    make buildfile tutorial=asap7-openroad"
     echo "    make syn       tutorial=asap7-openroad"
     echo "    make par       tutorial=asap7-openroad"

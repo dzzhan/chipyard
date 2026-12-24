@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# guestunmount 兼容包装, 与同目录的 guestmount 配套: 卸载后等待 fuse2fs 退出, 确保镜像已写完再返回。
+set -euo pipefail
+[ $# = 1 ] || { echo "用法: guestunmount MNT" >&2; exit 2; }
+mnt="$(readlink -f "$1")"
+state="${TMPDIR:-/tmp}/fm-guestmount-$(id -u)-$(printf %s "$mnt" | sha256sum | cut -c1-16)"
+
+umounted=0
+for _ in $(seq 1 20); do
+  if fusermount3 -u "$mnt" 2>"$state.err" || { [ "$(id -u)" = 0 ] && umount "$mnt" 2>>"$state.err"; }; then umounted=1; break; fi
+  sleep 0.5
+done
+[ "$umounted" = 1 ] || { echo "guestunmount(fuse2fs): 卸载 $mnt 失败: $(cat "$state.err")" >&2; exit 1; }
+
+if [ -f "$state.pid" ]; then
+  pid="$(cat "$state.pid")"
+  for _ in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$pid" 2>/dev/null; then echo "guestunmount(fuse2fs): fuse2fs($pid) 60s 内未退出, 镜像可能未写完" >&2; exit 1; fi
+fi
+rm -f "$state.pid" "$state.log" "$state.err"

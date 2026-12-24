@@ -10,6 +10,8 @@
 #
 # 用法: ./restore_chipyard_offline.sh [选项]
 #   --check-only      只做环境检查(第 1 步), 不改动系统
+#   --prefix DIR      安装到任意目录: 解到 DIR/chipyard (不改动 /data、/home, 自动重定位路径;
+#                     coursier 缓存仍在 $HOME/.cache/coursier)
 #   --target DIR      试装模式: 解到 DIR/chipyard, 不动 /data、/home;
 #                     验证时在用户命名空间里把它挂载到标准路径(见 README)
 #   --force           目标目录已存在时, 先改名为 <dir>.bak.<时间戳> 再恢复
@@ -26,21 +28,23 @@
 set -Eeuo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CHECK_ONLY=0; STAGE=""; FORCE=0; SKIP_SUM=0; DO_VERIFY=1; DEEP=0; YES=0
+CHECK_ONLY=0; PREFIX=""; STAGE=""; FORCE=0; SKIP_SUM=0; DO_VERIFY=1; DEEP=0; YES=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --check-only)    CHECK_ONLY=1; shift;;
+    --prefix)        PREFIX="$(readlink -m "$2")"; shift 2;;
     --target)        STAGE="$(readlink -m "$2")"; shift 2;;
     --force)         FORCE=1; shift;;
     --skip-checksum) SKIP_SUM=1; shift;;
     --no-verify)     DO_VERIFY=0; shift;;
     --deep)          DEEP=1; shift;;
     --yes|-y)        YES=1; shift;;
-    -h|--help)       sed -n '2,27p' "$0"; exit 0;;
+    -h|--help)       sed -n '2,29p' "$0"; exit 0;;
     *) echo "未知参数: $1"; exit 2;;
   esac
 done
+[ -n "$PREFIX" ] && [ -n "$STAGE" ] && { echo "--prefix 与 --target 不能同时使用"; exit 2; }
 
 LOG="$HERE/restore-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG") 2>&1
@@ -60,7 +64,10 @@ ask()  { [ "$YES" = 1 ] && return 0; read -r -p "$1 [y/N] " a; [[ "$a" =~ ^[Yy] 
 
 CANON_PARENT="$(dirname "$CANON_CY_DIR")"     # /data/z00008191
 CANON_NAME="$(basename "$CANON_CY_DIR")"      # chipyard
-if [ -n "$STAGE" ]; then
+if [ -n "$PREFIX" ]; then
+  MODE="prefix"
+  CY_PARENT="$PREFIX"; CY_DIR="$PREFIX/$CANON_NAME"; CS_PARENT="$HOME/.cache"
+elif [ -n "$STAGE" ]; then
   MODE="stage"
   CY_PARENT="$STAGE"; CY_DIR="$STAGE/$CANON_NAME"; CS_PARENT="$STAGE/home/.cache"
 else
@@ -120,7 +127,15 @@ if [ ${#MISSING_CMDS[@]} -eq 0 ]; then ok "必需命令齐全: ${need_cmds[*]}"
 else warn "缺少命令: ${MISSING_CMDS[*]} (将在第 2 步尝试自动安装)"; fi
 
 # 1.5 路径与权限
-if [ "$MODE" = canonical ]; then
+if [ "$MODE" = prefix ]; then
+  if [ -e "$CY_DIR" ] && [ -n "$(ls -A "$CY_DIR" 2>/dev/null)" ]; then
+    [ "$FORCE" = 1 ] && warn "$CY_DIR 已存在, --force: 将改名备份" || bad "$CY_DIR 已存在且非空 (加 --force 备份后覆盖)"
+  fi
+  probe_w="$CY_PARENT"; while [ ! -e "$probe_w" ]; do probe_w="$(dirname "$probe_w")"; done
+  if [ -w "$probe_w" ]; then ok "可写: $CY_PARENT (无需 sudo)"
+  elif have_sudo; then ok "需要 sudo 创建 $CY_PARENT (已具备 sudo 权限)"
+  else bad "$CY_PARENT 不可写且没有 sudo 权限"; fi
+elif [ "$MODE" = canonical ]; then
   if [ -e "$CY_DIR" ] && [ -n "$(ls -A "$CY_DIR" 2>/dev/null)" ]; then
     [ "$FORCE" = 1 ] && warn "$CY_DIR 已存在, --force: 将改名备份" || bad "$CY_DIR 已存在且非空 (加 --force 备份后覆盖)"
   fi
@@ -227,7 +242,29 @@ firemarshal 未随离线包一起打包(.git/modules 与 software/firemarshal �
 需要构建 Linux 镜像时, 再单独拷入 software/firemarshal。
 EOF
 
-if [ "$MODE" = canonical ]; then
+if [ "$MODE" = prefix ]; then
+  OLD_CY="$CANON_CY_DIR"
+  OLD_HOME_CY="$CANON_HOME/$CANON_NAME"
+  # 1) 入口脚本路径替换
+  for f in "$CY_DIR/env.sh" "$CY_DIR/sims/firesim/env.sh"; do
+    [ -f "$f" ] && sed -i "s|$OLD_CY|$CY_DIR|g; s|$OLD_HOME_CY|$CY_DIR|g" "$f"
+  done
+  # 2) .conda-env/bin/* 首行 shebang 替换 (内核解析 #! 不看 PATH)
+  for f in "$CY_DIR/.conda-env/bin"/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    head -c 2 "$f" 2>/dev/null | grep -q '^#!' || continue
+    head -n 1 "$f" 2>/dev/null | grep -q "$OLD_HOME_CY\|$OLD_CY" || continue
+    sed -i "1s|$OLD_HOME_CY|$CY_DIR|g; 1s|$OLD_CY|$CY_DIR|g" "$f"
+  done
+  # 3) .conda-env 内部文本配置 (activate.d / _sysconfigdata / pkgconfig)
+  for f in "$CY_DIR/.conda-env/etc/conda/activate.d"/* \
+           "$CY_DIR/.conda-env/lib/python3.10"/_sysconfigdata*.py \
+           "$CY_DIR/.conda-env/lib/pkgconfig"/*.pc; do
+    [ -f "$f" ] && grep -q "$OLD_HOME_CY\|$OLD_CY" "$f" 2>/dev/null && \
+      sed -i "s|$OLD_HOME_CY|$CY_DIR|g; s|$OLD_CY|$CY_DIR|g" "$f" || true
+  done
+  ok "已完成 --prefix 路径重定位 -> $CY_DIR"
+elif [ "$MODE" = canonical ]; then
   # conda 前缀写在 5000+ 个文件里: /home/z00008191/chipyard/.conda-env, env.sh 里是 /data/z00008191/chipyard
   CANON_HOME_CY="$CANON_HOME/$CANON_NAME"
   if [ ! -e "$CANON_HOME_CY" ] && [ ! -L "$CANON_HOME_CY" ]; then ln -s "$CY_DIR" "$CANON_HOME_CY"; fi
@@ -239,7 +276,25 @@ if [ "$MODE" = canonical ]; then
   fi
 fi
 
-cat > "$CY_DIR/env-offline.sh" <<EOF
+if [ "$MODE" = prefix ]; then
+  cat > "$CY_DIR/env-offline.sh" <<EOF
+# 离线环境入口 (--prefix 模式):  source $CY_DIR/env-offline.sh
+export CY_DIR="$CY_DIR"
+export CONDA_PREFIX="\$CY_DIR/.conda-env"
+export RISCV="\$CONDA_PREFIX/riscv-tools"
+export PATH="\$CONDA_PREFIX/bin:\$RISCV/bin:\$PATH"
+export GIT_EXEC_PATH="\$CONDA_PREFIX/libexec/git-core"
+export PERL5LIB="\$CONDA_PREFIX/lib/perl5/site_perl:\$CONDA_PREFIX/lib/perl5/vendor_perl:\$CONDA_PREFIX/lib/perl5/core_perl:\$CONDA_PREFIX/lib/perl5/5.32\${PERL5LIB:+:\$PERL5LIB}"
+[ -f "\$CONDA_PREFIX/ssl/cacert.pem" ] && export SSL_CERT_FILE="\$CONDA_PREFIX/ssl/cacert.pem"
+[ -f "\$CY_DIR/scripts/fix-open-files.sh" ] && source "\$CY_DIR/scripts/fix-open-files.sh"
+export COURSIER_CACHE="\$HOME/.cache/coursier/v1"
+export COURSIER_MODE=offline
+export SBT_OPTS="-Dsbt.ivy.home=\$CY_DIR/.ivy2 -Dsbt.global.base=\$CY_DIR/.sbt -Dsbt.boot.directory=\$CY_DIR/.sbt/boot/ -Dsbt.color=always -Dsbt.supershell=false -Dsbt.server.forcestart=true -Dsbt.offline=true"
+[ -n "\${JAVA_TOOL_OPTIONS:-}" ] || export JAVA_TOOL_OPTIONS="-Xmx8G -Xss8M -Duser.home=\$HOME -Djava.io.tmpdir=\$CY_DIR/.java_tmp"
+unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY
+EOF
+else
+  cat > "$CY_DIR/env-offline.sh" <<EOF
 # 离线环境入口:  source $CANON_CY_DIR/env-offline.sh
 # 先加载 Chipyard 自带的 env.sh(激活 .conda-env, 设置 RISCV/PATH), 再强制 sbt/coursier 离线。
 export CY_DIR=$CANON_CY_DIR
@@ -249,6 +304,7 @@ export SBT_OPTS="-Dsbt.ivy.home=\$CY_DIR/.ivy2 -Dsbt.global.base=\$CY_DIR/.sbt -
 [ -n "\${JAVA_TOOL_OPTIONS:-}" ] || export JAVA_TOOL_OPTIONS="-Xmx8G -Xss8M -Duser.home=\$HOME -Djava.io.tmpdir=\$CY_DIR/.java_tmp"
 unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY
 EOF
+fi
 ok "已生成 $CY_DIR/env-offline.sh"
 
 # ----------------------------------------------------------------------------
@@ -260,9 +316,12 @@ if [ "$DO_VERIFY" = 0 ]; then warn "按 --no-verify 跳过验证"; else
 #!/usr/bin/env bash
 set -Eeuo pipefail
 export HOME="$REAL_HOME"
-cd "$CANON_CY_DIR"
-export PATH="$CANON_CY_DIR/.conda-env/bin:$CANON_CY_DIR/.conda-env/riscv-tools/bin:/usr/bin:/bin"
-export RISCV="$CANON_CY_DIR/.conda-env/riscv-tools"
+cd "$CHECK_CY_DIR"
+export PATH="$CHECK_CY_DIR/.conda-env/bin:$CHECK_CY_DIR/.conda-env/riscv-tools/bin:/usr/bin:/bin"
+export RISCV="$CHECK_CY_DIR/.conda-env/riscv-tools"
+export GIT_EXEC_PATH="$CHECK_CY_DIR/.conda-env/libexec/git-core"
+export PERL5LIB="$CHECK_CY_DIR/.conda-env/lib/perl5/site_perl:$CHECK_CY_DIR/.conda-env/lib/perl5/vendor_perl:$CHECK_CY_DIR/.conda-env/lib/perl5/core_perl:$CHECK_CY_DIR/.conda-env/lib/perl5/5.32"
+export COURSIER_CACHE="$HOME/.cache/coursier/v1"
 export COURSIER_MODE=offline
 pass=0; fail=0
 chk() { local name="$1"; shift; if out="$("$@" 2>&1)"; then printf "  [ OK ] %-28s %s\n" "$name" "$(echo "$out" | head -1 | cut -c1-80)"; pass=$((pass+1)); else printf "  [FAIL] %-28s\n%s\n" "$name" "$(echo "$out" | tail -5)"; fail=$((fail+1)); fi; }
@@ -286,8 +345,8 @@ cat > "$T/t.v" <<'V'
 module t; initial begin $display("verilator-ok"); $finish; end endmodule
 V
 chk "verilator+g++ 编译" bash -c "cd $T && verilator --binary --timing t.v >/dev/null 2>&1 && ./obj_dir/Vt"
-SBT="java -jar scripts/sbt-launch.jar -Dsbt.ivy.home=$CANON_CY_DIR/.ivy2 -Dsbt.global.base=$CANON_CY_DIR/.sbt -Dsbt.boot.directory=$CANON_CY_DIR/.sbt/boot/ -Dsbt.color=false -Dsbt.supershell=false -Dsbt.offline=true"
-export JAVA_TOOL_OPTIONS="-Xmx8G -Xss8M -Duser.home=$HOME -Djava.io.tmpdir=$CANON_CY_DIR/.java_tmp"
+SBT="java -jar scripts/sbt-launch.jar -Dsbt.ivy.home=$CHECK_CY_DIR/.ivy2 -Dsbt.global.base=$CHECK_CY_DIR/.sbt -Dsbt.boot.directory=$CHECK_CY_DIR/.sbt/boot/ -Dsbt.color=false -Dsbt.supershell=false -Dsbt.offline=true"
+export JAVA_TOOL_OPTIONS="-Xmx8G -Xss8M -Duser.home=$HOME -Djava.io.tmpdir=$CHECK_CY_DIR/.java_tmp"
 chk "sbt 离线解析(chipyard)" bash -c "$SBT 'project chipyard' update 'exit' > \$0 2>&1; tail -3 \$0 | grep -q success && echo 'success (project chipyard update)' || { tail -15 \$0; false; }" "$T/sbt.log"
 if [ "${DEEP:-0}" = 1 ]; then
   chk "生成 Rocket RTL" bash -c "make -C sims/verilator verilog CONFIG=TinyRocketConfig >/tmp/deep_verilog.log 2>&1 && tail -1 /tmp/deep_verilog.log"
@@ -296,7 +355,9 @@ echo "  汇总: 通过 $pass, 失败 $fail"
 [ "$fail" = 0 ]
 INNER
   chmod +x "$VDIR/inner.sh"
-  export REAL_HOME="$HOME" CANON_CY_DIR DEEP
+  CHECK_CY_DIR="$CANON_CY_DIR"
+  [ "$MODE" = prefix ] && CHECK_CY_DIR="$CY_DIR"
+  export REAL_HOME="$HOME" CANON_CY_DIR CHECK_CY_DIR DEEP
   rc=0
   if [ "$MODE" = stage ]; then
     # 试装: 在命名空间里把试装目录 bind 到标准路径
@@ -324,9 +385,9 @@ echo
 echo "=================================================================="
 if [ "$NFAIL" = 0 ]; then
   echo "恢复完成 ($NWARN 项警告)。使用方法:"
-  if [ "$MODE" = canonical ]; then
-    echo "    source $CANON_CY_DIR/env-offline.sh"
-    echo "    cd $CANON_CY_DIR/sims/verilator && make CONFIG=RocketConfig ..."
+  if [ "$MODE" = canonical ] || [ "$MODE" = prefix ]; then
+    echo "    source $CY_DIR/env-offline.sh"
+    echo "    cd $CY_DIR/sims/verilator && make CONFIG=RocketConfig ..."
   else
     echo "  试装目录 $CY_DIR 仅用于验证, 正式使用请不带 --target 重新运行。"
   fi
